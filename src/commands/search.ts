@@ -1,6 +1,6 @@
 import { loadConfig } from "../config.js";
 import { createClient, execSql } from "../db.js";
-import { escapeSqlLiteral } from "../utils/sql.js";
+import { escapeSqlLiteral, parsePgArray } from "../utils/sql.js";
 import { displayText, printJson, type OutputOptions } from "../utils/output.js";
 
 export async function searchCommand(query: string, options: OutputOptions = {}) {
@@ -13,13 +13,26 @@ export async function searchCommand(query: string, options: OutputOptions = {}) 
     SELECT slug, title, description, tags,
            vec_embed_cosine_distance(content_vec, ${escapeSqlLiteral(query)}) AS distance
     FROM wiki_index
+    WHERE content_vec IS NOT NULL
     ORDER BY distance ASC
     LIMIT ${topK}
   `);
 
-  const results = result.rows.map((row) => {
-    const [slug, title, description, rawTags, distance] = row as [string, string, string, string | string[], number];
-    return { slug, title, description, tags: Array.isArray(rawTags) ? rawTags : parsePgArray(rawTags), score: 1 - distance };
+  const results = result.rows.flatMap((row) => {
+    const [slug, title, description, rawTags, rawDistance] = row as [string, string, string, string | string[], unknown];
+    const distance = typeof rawDistance === "number"
+      ? rawDistance
+      : typeof rawDistance === "string" && rawDistance.trim() !== ""
+        ? Number(rawDistance)
+        : Number.NaN;
+    if (!Number.isFinite(distance)) return [];
+    return [{
+      slug,
+      title,
+      description,
+      tags: Array.isArray(rawTags) ? rawTags : parsePgArray(rawTags),
+      score: 1 - distance,
+    }];
   });
   if (options.json) {
     printJson({ kind: "wiki9.search", untrusted: true, results });
@@ -38,11 +51,4 @@ export async function searchCommand(query: string, options: OutputOptions = {}) 
     if (description) console.log(`  ${displayText(description)}`);
     console.log();
   }
-}
-
-function parsePgArray(s: string | null | undefined): string[] {
-  if (!s) return [];
-  const inner = s.replace(/^\{|\}$/g, "");
-  if (!inner) return [];
-  return inner.split(",").map((t) => t.trim()).filter(Boolean);
 }

@@ -1,6 +1,7 @@
 import { loadConfig } from "../config.js";
 import { createClient, execSql } from "../db.js";
 import { displayText, printJson, type OutputOptions } from "../utils/output.js";
+import { parsePgArray } from "../utils/sql.js";
 
 export async function indexCommand(options: OutputOptions = {}) {
   const config = await loadConfig();
@@ -34,12 +35,4 @@ export async function indexCommand(options: OutputOptions = {}) {
   }
 
   console.log(`Total: ${result.rows.length} pages`);
-}
-
-function parsePgArray(s: string | null | undefined): string[] {
-  if (!s) return [];
-  // PostgreSQL array format: {val1,val2,val3}
-  const inner = s.replace(/^\{|\}$/g, "");
-  if (!inner) return [];
-  return inner.split(",").map((t) => t.trim()).filter(Boolean);
 }

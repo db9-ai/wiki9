@@ -2,15 +2,17 @@ import { lstat, open, rename } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { contentHash, fileHash } from "../utils/hash.js";
-import { ensureSafeDirectory, isNotFound, isRelativeFilePath, readSafeFile, remoteChildPath } from "../utils/paths.js";
+import { ensureSafeDirectory, isNotFound, isRelativeFilePath, openSafeFile, readSafeFile, remoteChildPath } from "../utils/paths.js";
 import { loadConfig } from "../config.js";
 import { createClient, execSql, initSchema } from "../db.js";
 import { escapeSqlLiteral } from "../utils/sql.js";
 import { displayText } from "../utils/output.js";
+import { cliError } from "../utils/errors.js";
 import { operationRecorder, type OperationRecorder } from "../utils/operations.js";
 import {
   collectSourceFileEntries,
   collectWikiPageEntries,
+  isMarkdownWikiPath,
   loadSourceFile,
   loadWikiPage,
   parseFrontmatter,
@@ -21,6 +23,7 @@ import {
 const SYNC_STATE_DIR = ".wiki9";
 const SYNC_STATE_FILE = "sync-state.json";
 const SYNC_STATE_VERSION = 3;
+const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}))?$/;
 
 interface SyncOptions {
   full?: boolean;
@@ -77,10 +80,11 @@ async function loadSyncState(dir: string, dbId: string): Promise<SyncState | nul
       !parsed || (parsed.version !== 2 && parsed.version !== SYNC_STATE_VERSION)
       || parsed.database !== dbId
       || typeof parsed.lastSuccessfulSyncAt !== "string"
+      || !ISO_TIMESTAMP_PATTERN.test(parsed.lastSuccessfulSyncAt)
       || !Number.isFinite(Date.parse(parsed.lastSuccessfulSyncAt))
       || Date.parse(parsed.lastSuccessfulSyncAt) > Date.now()
       || !Array.isArray(parsed.wikiPaths)
-      || !parsed.wikiPaths.every((value) => isRelativeFilePath(value) && value.endsWith(".md"))
+      || !parsed.wikiPaths.every((value) => isRelativeFilePath(value) && isMarkdownWikiPath(value))
       || !Array.isArray(parsed.sourcePaths)
       || !parsed.sourcePaths.every(isRelativeFilePath)
       || typeof parsed.hasLogFile !== "boolean"
@@ -225,7 +229,7 @@ async function walkRemoteFiles(
       files.push(...(await walkRemoteFiles(fsClient, childPath)));
       continue;
     }
-    if (entry.type !== "file") throw new Error("Cannot sync a remote special file");
+    if (entry.type !== "file") throw cliError("Cannot sync a remote special file");
     files.push({ path: childPath, size: entry.size, mtime: entry.mtime });
   }
   return files;
@@ -233,7 +237,8 @@ async function walkRemoteFiles(
 
 async function localLogExists(dir: string): Promise<boolean> {
   try {
-    await readSafeFile(dir, join(dir, "log.md"));
+    const file = await openSafeFile(dir, join(dir, "log.md"));
+    await file.close();
     return true;
   } catch (error) {
     if (isNotFound(error)) return false;
@@ -247,8 +252,14 @@ async function inspectRemote(client: ReturnType<typeof createClient>, dbId: stri
     "SELECT page_slug, source_path FROM wiki_page_sources ORDER BY page_slug, source_path");
   const fsClient = await client.fs.connect(dbId);
   try {
+    const allWikiFiles = await walkRemoteFiles(fsClient, "/wiki");
+    const wikiFiles = allWikiFiles.filter((file) => isMarkdownWikiPath(file.path));
+    const nonMarkdownWikiPaths = allWikiFiles
+      .filter((file) => !isMarkdownWikiPath(file.path))
+      .map((file) => file.path)
+      .sort();
     const files = [
-      ...(await walkRemoteFiles(fsClient, "/wiki")),
+      ...wikiFiles,
       ...(await walkRemoteFiles(fsClient, "/sources")),
     ];
     try {
@@ -263,6 +274,7 @@ async function inspectRemote(client: ReturnType<typeof createClient>, dbId: stri
       indexRows: index.rows,
       referenceRows: references.rows,
       paths: files.map((file) => file.path),
+      nonMarkdownWikiPaths,
       snapshot,
       legacySnapshot: snapshot.slice(0, 16),
     };
@@ -300,14 +312,20 @@ function requirePruneApproval(
     console.log(`Remote-only data outside the saved sync state (${unknown.length} entries):`);
     for (const path of unknown) console.log(`  ${displayText(path)}`);
     if (!prune) {
-      throw new Error("Remote data was not changed. Restore missing files with `wiki9 init`, or review the list and explicitly run `wiki9 sync --full --prune`.");
+      throw cliError("Remote data was not changed. Restore missing files with `wiki9 init`, or review the list and explicitly run `wiki9 sync --full --prune`.");
     }
   }
+  if (!prune && remote.nonMarkdownWikiPaths.length > 0) {
+    console.error(
+      `Warning: ignoring ${remote.nonMarkdownWikiPaths.length} unsupported non-markdown remote file(s) under /wiki (run \`wiki9 sync --full --prune\` to remove them).`,
+    );
+  }
+  const pathsToDelete = prune ? [...stalePaths, ...remote.nonMarkdownWikiPaths] : stalePaths;
   const slugs = [...new Set([
     ...remote.indexRows.filter(([slug]) => !localSlugs.has(slug as string)).map(([slug]) => slug as string),
     ...[...previousSlugs].filter((slug) => !localSlugs.has(slug)),
   ])];
-  return { paths: stalePaths, slugs };
+  return { paths: pathsToDelete, slugs };
 }
 
 async function deleteSql(
@@ -488,15 +506,18 @@ async function buildLogSyncFile(
 ): Promise<SyncableFile | null> {
   const logPath = join(dir, "log.md");
   try {
-    const [logContent, logStats] = await Promise.all([
-      readSafeFile(dir, logPath).then((bytes) => bytes.toString("utf-8")),
-      lstat(logPath),
-    ]);
+    const file = await openSafeFile(dir, logPath);
+    let logStats;
+    try {
+      logStats = await file.stat();
+    } finally {
+      await file.close();
+    }
     return {
       path: "/log.md",
       size: logStats.size,
       mtimeMs: logStats.mtimeMs,
-      write: () => writer("/log.md", logContent),
+      write: async () => writer("/log.md", (await readSafeFile(dir, logPath)).toString("utf-8")),
     };
   } catch (error) {
     if (isNotFound(error)) return null;
@@ -516,9 +537,6 @@ async function performFullSync(
   forceRewrite: boolean,
   record: OperationRecorder,
 ): Promise<{ created: number; updated: number; deleted: number; unchanged: number; referencedSourcePaths: Set<string>; pageSourceRows: PageSourceRow[]; hasLogFile: boolean }> {
-  const wikiFiles = await Promise.all(wikiEntries.map(loadWikiPage));
-  const sourceFiles = await Promise.all(sourceEntries.map(loadSourceFile));
-
   console.log("Loading remote wiki index...");
   const existing = await execSql(client, dbId, "SELECT slug, content_hash FROM wiki_index");
   const existingMap = new Map<string, string>();
@@ -533,7 +551,8 @@ async function performFullSync(
   const pageSourceRows: PageSourceRow[] = [];
   const referencedSourcePaths = new Set<string>();
 
-  for (const file of wikiFiles) {
+  for (const entry of wikiEntries) {
+    const file = await loadWikiPage(entry);
     const { title, description, tags, sources } = parseFrontmatter(file.content);
     const pageTitle = title || file.slug;
     const pageDesc = description || "";
@@ -583,19 +602,19 @@ async function performFullSync(
   try {
     const fsClient = await client.fs.connect(dbId);
     try {
-      const wikiSyncFiles: SyncableFile[] = wikiFiles.map((file) => ({
-        path: `/wiki/${file.path}`,
-        size: file.size,
-        mtimeMs: file.mtimeMs,
-        forceWrite: forceRewrite || state?.fileHashes[`wiki/${file.path}`] !== fileHashes[`wiki/${file.path}`],
-        write: () => fsClient.writeFile(`/wiki/${file.path}`, file.content),
+      const wikiSyncFiles: SyncableFile[] = wikiEntries.map((entry) => ({
+        path: `/wiki/${entry.path}`,
+        size: entry.size,
+        mtimeMs: entry.mtimeMs,
+        forceWrite: forceRewrite || state?.fileHashes[`wiki/${entry.path}`] !== fileHashes[`wiki/${entry.path}`],
+        write: async () => fsClient.writeFile(`/wiki/${entry.path}`, (await loadWikiPage(entry)).content),
       }));
-      const sourceSyncFiles: SyncableFile[] = sourceFiles.map((file) => ({
-        path: `/sources/${file.path}`,
-        size: file.size,
-        mtimeMs: file.mtimeMs,
-        forceWrite: forceRewrite || state?.fileHashes[`sources/${file.path}`] !== fileHashes[`sources/${file.path}`],
-        write: () => fsClient.writeFile(`/sources/${file.path}`, file.bytes),
+      const sourceSyncFiles: SyncableFile[] = sourceEntries.map((entry) => ({
+        path: `/sources/${entry.path}`,
+        size: entry.size,
+        mtimeMs: entry.mtimeMs,
+        forceWrite: forceRewrite || state?.fileHashes[`sources/${entry.path}`] !== fileHashes[`sources/${entry.path}`],
+        write: async () => fsClient.writeFile(`/sources/${entry.path}`, (await loadSourceFile(entry)).bytes),
       }));
       const logSyncFile = await buildLogSyncFile(dir, (path, content) => fsClient.writeFile(path, content));
       if (logSyncFile) logSyncFile.forceWrite = forceRewrite || state?.fileHashes["log.md"] !== fileHashes["log.md"];
@@ -614,7 +633,7 @@ async function performFullSync(
       await fsClient.close();
     }
   } catch {
-    throw new Error("File sync failed; local sync state was not advanced. Retry sync after resolving the error.");
+    throw cliError("File sync failed; local sync state was not advanced. Retry sync after resolving the error.");
   }
 
   return { created, updated, deleted, unchanged, referencedSourcePaths, pageSourceRows, hasLogFile };
@@ -637,11 +656,9 @@ async function performLightweightSync(
   const deletedSourcePaths = deletionPlan.paths.filter((path) => path.startsWith("/sources/"));
 
   console.log(
-    `Using lightweight sync since ${state.lastSuccessfulSyncAt} (${changedWikiEntries.length} wiki pages changed, ${changedSourceEntries.length} source files changed, ${deletedWikiSlugs.length} wiki pages deleted, ${deletedSourcePaths.length} source files deleted).`,
+    `Using lightweight sync since ${displayText(state.lastSuccessfulSyncAt)} (${changedWikiEntries.length} wiki pages changed, ${changedSourceEntries.length} source files changed, ${deletedWikiSlugs.length} wiki pages deleted, ${deletedSourcePaths.length} source files deleted).`,
   );
 
-  const changedWikiFiles = await Promise.all(changedWikiEntries.map(loadWikiPage));
-  const changedSourceFiles = await Promise.all(changedSourceEntries.map(loadSourceFile));
   const referencedSourcePaths = new Set<string>();
   const pageSourceRows: PageSourceRow[] = [];
 
@@ -650,7 +667,7 @@ async function performLightweightSync(
   let deleted = 0;
 
   const affectedSlugs = Array.from(new Set([
-    ...changedWikiFiles.map((file) => file.slug),
+    ...changedWikiEntries.map((entry) => entry.slug),
     ...deletedWikiSlugs,
   ]));
 
@@ -665,7 +682,8 @@ async function performLightweightSync(
     existingMap = new Map(existing.rows.map((row) => [row[0] as string, row[1] as string]));
   }
 
-  for (const file of changedWikiFiles) {
+  for (const entry of changedWikiEntries) {
+    const file = await loadWikiPage(entry);
     const { title, description, tags, sources } = parseFrontmatter(file.content);
     const pageTitle = title || file.slug;
     const pageDesc = description || "";
@@ -714,17 +732,17 @@ async function performLightweightSync(
   try {
     const fsClient = await client.fs.connect(dbId);
     try {
-      const wikiSyncFiles: SyncableFile[] = changedWikiFiles.map((file) => ({
-        path: `/wiki/${file.path}`,
-        size: file.size,
-        mtimeMs: file.mtimeMs,
-        write: () => fsClient.writeFile(`/wiki/${file.path}`, file.content),
+      const wikiSyncFiles: SyncableFile[] = changedWikiEntries.map((entry) => ({
+        path: `/wiki/${entry.path}`,
+        size: entry.size,
+        mtimeMs: entry.mtimeMs,
+        write: async () => fsClient.writeFile(`/wiki/${entry.path}`, (await loadWikiPage(entry)).content),
       }));
-      const sourceSyncFiles: SyncableFile[] = changedSourceFiles.map((file) => ({
-        path: `/sources/${file.path}`,
-        size: file.size,
-        mtimeMs: file.mtimeMs,
-        write: () => fsClient.writeFile(`/sources/${file.path}`, file.bytes),
+      const sourceSyncFiles: SyncableFile[] = changedSourceEntries.map((entry) => ({
+        path: `/sources/${entry.path}`,
+        size: entry.size,
+        mtimeMs: entry.mtimeMs,
+        write: async () => fsClient.writeFile(`/sources/${entry.path}`, (await loadSourceFile(entry)).bytes),
       }));
       const actualLogSyncFile = await buildLogSyncFile(dir, (path, content) => fsClient.writeFile(path, content));
       const changedLogSyncFile = actualLogSyncFile && state.fileHashes["log.md"] !== fileHashes["log.md"]
@@ -744,14 +762,14 @@ async function performLightweightSync(
       await fsClient.close();
     }
   } catch {
-    throw new Error("File sync failed; local sync state was not advanced. Retry sync after resolving the error.");
+    throw cliError("File sync failed; local sync state was not advanced. Retry sync after resolving the error.");
   }
 
   return { created, updated, deleted, unchanged, referencedSourcePaths, pageSourceRows, hasLogFile };
 }
 
 export async function syncCommand(options: SyncOptions = {}) {
-  if (options.prune && !options.full) throw new Error("--prune requires --full");
+  if (options.prune && !options.full) throw cliError("--prune requires --full");
   const config = await loadConfig();
   const record = operationRecorder(process.cwd(), config.db9.database);
   await record({ operation: "sync", outcome: "started" });
@@ -775,7 +793,7 @@ async function synchronize(
   console.log("Scanning local files...");
   try {
     await lstat(join(dir, SYNC_STATE_DIR, "restore-incomplete"));
-    throw new Error("Remote restore is incomplete. Retry `wiki9 init` before syncing.");
+    throw cliError("Remote restore is incomplete. Retry `wiki9 init` before syncing.");
   } catch (error) {
     if (!isNotFound(error)) throw error;
   }
@@ -800,7 +818,7 @@ async function synchronize(
   const remote = await inspectRemote(client, dbId);
   const snapshot = state?.version === 2 ? remote.legacySnapshot : remote.snapshot;
   if (state && snapshot !== state.remoteSnapshot && !options.prune) {
-    throw new Error("Remote data changed since this directory last synced. Restore and merge changes in a separate directory before syncing, or explicitly review `wiki9 sync --full --prune` to replace remote data.");
+    throw cliError("Remote data changed since this directory last synced. Restore and merge changes in a separate directory before syncing, or explicitly review `wiki9 sync --full --prune` to replace remote data.");
   }
   const deletionPlan = requirePruneApproval(remote, state, wikiEntries, sourceEntries, hasLogFile, !!options.prune);
   const targets = [...deletionPlan.slugs.map((slug) => `index: ${slug}`), ...deletionPlan.paths];

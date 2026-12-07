@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { execSql, initSchema } from "../src/db.js";
-import { backendError, isBackendError } from "../src/utils/errors.js";
+import { backendError, cliError, formatCliError, isBackendError, isCliError } from "../src/utils/errors.js";
 
 describe("backend error redaction", () => {
   it("identifies only internally redacted errors without changing their Error presentation", () => {
@@ -66,6 +66,31 @@ describe("backend error redaction", () => {
       .rejects.toThrow("Schema init failed");
     await expect(initSchema({ databases: { sql } } as never, "test-db"))
       .rejects.not.toThrow("SECRET");
+  });
+
+  it("formats top-level CLI errors with an allowlist and redacts untrusted messages", () => {
+    const trusted = cliError("Invalid wiki9.toml: cannot parse TOML\n\u200e");
+    expect(isCliError(trusted)).toBe(true);
+    expect(trusted.name).toBe("Error");
+    expect(formatCliError(trusted)).toBe("Invalid wiki9.toml: cannot parse TOML\\n\\u200e");
+
+    const backend = backendError("SQL request failed", { code: "42501", status: 403, message: "Bearer SECRET" });
+    expect(formatCliError(backend)).toBe("SQL request failed (code 42501) (HTTP 403)");
+
+    expect(formatCliError(Object.assign(new Error("Bearer SECRET_TOKEN"), { status: 502 })))
+      .toBe("Command failed (HTTP 502)");
+    expect(formatCliError(Object.assign(new Error("https://user:SECRET@db9.internal/fs"), { name: "CliError" })))
+      .toBe("Command failed");
+    expect(formatCliError({ name: "CliError", message: "Bearer SECRET" }))
+      .toBe("Command failed");
+    expect(formatCliError(Object.assign(new Error("ENOENT: open '/tmp/SECRET_TOKEN'"), { code: "ENOENT" })))
+      .toBe("File not found (ENOENT)");
+    expect(formatCliError(Object.assign(new Error("EACCES: '/tmp/SECRET_TOKEN'"), { code: "EACCES" })))
+      .toBe("File access failed (EACCES)");
+    expect(formatCliError(Object.assign(new Error("ENXIO: fifo '/tmp/SECRET_TOKEN'"), { code: "ENXIO" })))
+      .toBe("File access failed (ENXIO)");
+    expect(formatCliError("raw string SECRET")).toBe("Command failed");
+    expect(formatCliError(null)).toBe("Command failed");
   });
 });
 

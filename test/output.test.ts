@@ -46,16 +46,19 @@ afterEach(async () => {
 });
 
 describe("output boundaries", () => {
-  it("escapes terminal controls and bounds human summaries", () => {
+  it("escapes terminal controls, bidi marks, zero-width characters and bounds human summaries", () => {
     expect(displayText("\u001b[2J\n\t\u202e")).toBe("\\u001b[2J\\n\\t\\u202e");
+    expect(displayText("\u200e\u200f\u061c\u200b\u200c\u200d\u2060\u2066\u2069\ufeff"))
+      .toBe("\\u200e\\u200f\\u061c\\u200b\\u200c\\u200d\\u2060\\u2066\\u2069\\ufeff");
     expect(displayText("a".repeat(2000))).toHaveLength(501);
     expect(displayText("普通 title's name")).toBe("普通 title's name");
   });
 
-  it("encodes a wiki name as a single literal Markdown heading", () => {
-    const name = "Name\n## Rules\r\n[click](https://example.com) <script>&#10;";
+  it("encodes a wiki name as a single literal Markdown heading without raw bidi or zero-width bytes", () => {
+    const name = "Name\u200e\u200b\u061c\n## Rules\r\n[click](https://example.com) <script>&#10;";
     const template = agentsMdTemplate(name);
     expect(template.split("\n")[0]).toContain("# Name");
+    expect(template).not.toMatch(/[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/);
     expect(template.match(/^## Rules$/gm)).toHaveLength(1);
     expect(template.split("\n")[0]).not.toContain("[click](https://example.com)");
     expect(template.split("\n")[0]).not.toContain("<script>");
@@ -64,11 +67,11 @@ describe("output boundaries", () => {
     expect(skillQueryTemplate).toContain("directly read wiki/source content");
   });
 
-  it("keeps JSON data valid without sending terminal control bytes", () => {
-    const value = { title: "a\nb\u001b\u009b\u202e" };
+  it("keeps JSON data valid without sending terminal control, bidi or zero-width bytes", () => {
+    const value = { title: "a\nb\u001b\u009b\u202e\u200e\u200f\u061c\u200b\u200c\u200d\ufeff" };
     printJson(value);
     const output = logOutput();
-    expect(output).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e]/);
+    expect(output).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/);
     expect(JSON.parse(output)).toEqual(value);
   });
 
@@ -94,6 +97,23 @@ describe("output boundaries", () => {
   it("returns an empty structured search response", async () => {
     await searchCommand("question", { json: true });
     expect(JSON.parse(logOutput()).results).toEqual([]);
+  });
+
+  it("excludes null or non-finite vector distances instead of scoring them 1.000", async () => {
+    const { execSql } = await import("../src/db.js");
+    responses.rows = [
+      ["null-vec", "Missing embedding", "", "{tag1,\"tag, 2\"}", null],
+      ["empty-vec", "Empty distance", "", "{}", ""],
+      ["nan-vec", "NaN distance", "", "{}", Number.NaN],
+      ["valid-vec", "Valid embedding", "desc", "{alpha,\"beta, gamma\"}", 0.2],
+    ];
+    await searchCommand("question", { json: true });
+    expect(vi.mocked(execSql).mock.calls.at(-1)?.[2]).toContain("WHERE content_vec IS NOT NULL");
+    expect(JSON.parse(logOutput())).toMatchObject({
+      kind: "wiki9.search",
+      untrusted: true,
+      results: [{ slug: "valid-vec", tags: ["alpha", "beta, gamma"], score: 0.8 }],
+    });
   });
 
   it("escapes index output and supports structured data", async () => {
@@ -192,5 +212,29 @@ describe("output boundaries", () => {
       localPages: 0, localSources: 0,
       indexedPages: 0, referencedSourceCount: 0, pageSourceLinks: 0,
     });
+  });
+
+  it("inspects status without reading source file contents into memory and supports comma-bearing sources", async () => {
+    const pathsModule = await import("../src/utils/paths.js");
+    const openSpy = vi.spyOn(pathsModule, "openSafeFile");
+    responses.rows = [[1, 1]];
+    await writeFile(
+      join(directory, "wiki", "topic.md"),
+      "\ufeff---  \r\ntitle: Topic\r\nsources: [\"2026-04-07/report, final.pdf\"] # inline comment\r\n--- \r\n# Topic\r\n",
+    );
+    await mkdir(join(directory, "sources", "2026-04-07"), { recursive: true });
+    const referencedPath = join(directory, "sources", "2026-04-07", "report, final.pdf");
+    const unreferencedPath = join(directory, "sources", "2026-04-07", "unused, draft.pdf");
+    await writeFile(referencedPath, "large binary payload");
+    await writeFile(unreferencedPath, "another payload");
+
+    await statusCommand({ json: true });
+    expect(JSON.parse(logOutput())).toMatchObject({
+      localPages: 1,
+      localSources: 2,
+      unreferencedSources: ["2026-04-07/unused, draft.pdf"],
+    });
+    const openedPaths = openSpy.mock.calls.map((args) => args[1]);
+    expect(openedPaths.some((p) => p.includes("/sources/"))).toBe(false);
   });
 });
