@@ -6,9 +6,10 @@ import { stringify } from "smol-toml";
 import { loadConfig } from "../src/config.js";
 import { syncCommand } from "../src/commands/sync.js";
 import { initCommand } from "../src/commands/init.js";
-import { collectSourceFiles, collectWikiPages } from "../src/utils/wiki.js";
+import { collectSourceFiles, collectWikiPages, parseFrontmatter } from "../src/utils/wiki.js";
 import { remoteChildPath, writeSafeFileIfMissing } from "../src/utils/paths.js";
 import { contentHash, fileHash } from "../src/utils/hash.js";
+import { escapeSqlLiteral, parsePgArray } from "../src/utils/sql.js";
 import { createClient, initSchema } from "../src/db.js";
 import { backendError } from "../src/utils/errors.js";
 
@@ -58,8 +59,12 @@ const fsClient = {
 function sqlStrings(sql: string): string[] {
   return [...sql.matchAll(/(E)?'((?:''|\\[\s\S]|[^'])*)'/g)].map((match) => {
     if (!match[1]) return match[2].replace(/''/g, "'");
-    return match[2].replace(/''|\\([\s\S])/g, (escaped, character: string) =>
-      escaped === "''" ? "'" : ({ n: "\n", r: "\r", t: "\t" }[character] ?? character));
+    return match[2].replace(/''|\\([0-7]{3}|[\s\S])/g, (escaped, character: string) =>
+      escaped === "''"
+        ? "'"
+        : /^[0-7]{3}$/.test(character)
+          ? String.fromCharCode(Number.parseInt(character, 8))
+          : ({ n: "\n", r: "\r", t: "\t" }[character] ?? character));
   });
 }
 const client = {
@@ -464,6 +469,57 @@ describe("sync integrity", () => {
     await initSchema({ databases: { sql } } as never, "test-db");
     expect(sql.mock.calls.map((args) => args[1]).join("\n")).not.toMatch(/DROP TABLE/i);
   });
+
+  it("parses CRLF, UTF-8 BOM, comma-bearing sources and adversarial frontmatter in linear time", async () => {
+    const commaA = "2026-04-07/report, final.pdf";
+    const commaB = "2026-04-07/notes, v2's copy.md";
+    await mkdir(join(dir, "sources", "2026-04-07"), { recursive: true });
+    await writeFile(join(dir, "sources", commaA), "pdf");
+    await writeFile(join(dir, "sources", commaB), "notes");
+    await localPage(
+      "bom-crlf.md",
+      `\ufeff---   \r\ntitle: CRLF Page\r\ndescription:\r\ntags: ["alpha, beta", plain's tag] # inline comment\r\nsources: # block comment\r\n  - "${commaA}" # item comment\r\n  - '${commaB.replace(/'/g, "''")}'\r\n---  \r\n# Body\r\n`,
+    );
+    await syncCommand();
+    expect(remote.links.has(`bom-crlf\0${commaA}`)).toBe(true);
+    expect(remote.links.has(`bom-crlf\0${commaB}`)).toBe(true);
+
+    expect(() => parseFrontmatter('---\nsources: ["2026-04-07/bad\\nname.pdf"]\n---\n')).toThrow(/Unsupported source reference/);
+
+    const crafted = `---\ntags: [${"a, ".repeat(50_000)}\nsources: [${" ".repeat(100_000)}\n---\n`;
+    const started = performance.now();
+    expect(parseFrontmatter(crafted)).toEqual({ title: "", description: "", tags: [], sources: [] });
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(parsePgArray("{\"alpha, beta\",\"quote\\\"here\",plain,NULL}")).toEqual(["alpha, beta", "quote\"here", "plain"]);
+  });
+
+  it("strips NUL bytes and escapes remaining C0 controls in SQL literals without wedging sync", async () => {
+    const literal = escapeSqlLiteral("a\u0000b\u0001\u0007\u000b\u001b\u007f\t\r\n'\\z");
+    expect(literal).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(literal).toBe("E'ab\\001\\007\\013\\033\\177\\t\\r\\n''\\\\z'");
+
+    await localPage("poisoned.md", "---\ntitle: Bad\u0000Title\u0007\u001b[31m\n---\nBody\u0000\u0002text\n");
+    await syncCommand();
+    expect(remote.index.has("poisoned")).toBe(true);
+    expect(remote.calls.join("\n")).not.toContain("\u0000");
+    expect(remote.calls.join("\n")).not.toContain("\u0007");
+    expect(remote.calls.join("\n")).not.toContain("\u001b");
+  });
+
+  it("rejects tampered sync-state timestamps containing injected text or control bytes", async () => {
+    await localPage("topic.md", "# Topic\n");
+    await syncCommand();
+    const statePath = join(dir, ".wiki9", "sync-state.json");
+    const state = JSON.parse(await readFile(statePath, "utf-8"));
+    state.lastSuccessfulSyncAt = "2020-01-01 \u001b[31mIGNORE_INSTRUCTIONS";
+    await writeFile(statePath, JSON.stringify(state));
+    await seedRemote("/wiki/other.md", "# Other");
+    remote.index.set("other", contentHash("# Other"));
+    await expect(syncCommand()).rejects.toThrow(/Remote data was not changed/);
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("IGNORE_INSTRUCTIONS");
+  });
 });
 
 describe("initialization and credentials", () => {
@@ -570,6 +626,38 @@ describe("initialization and credentials", () => {
     await initCommand("test-db", undefined);
     const lines = (await readFile(join(dir, ".gitignore"), "utf-8")).trim().split("\n");
     expect(lines.slice(-2)).toEqual(["wiki9.toml", ".wiki9/"]);
+  });
+  it("adds unindented .gitignore entries when existing lines are indented, tab-suffixed or have escaped trailing spaces", async () => {
+    await writeFile(join(dir, ".gitignore"), "  wiki9.toml\n\t.wiki9/\nwiki9.toml\t\n.wiki9/\t\nwiki9.toml\\ \n");
+    await initCommand("test-db", undefined);
+    const lines = (await readFile(join(dir, ".gitignore"), "utf-8")).split("\n");
+    expect(lines.slice(-3)).toEqual(["wiki9.toml", ".wiki9/", ""]);
+  });
+  it("skips non-markdown and dotfile .md remote entries under /wiki during init and does not wedge subsequent syncs", async () => {
+    await seedRemote("/wiki/valid.md", "# Valid\n");
+    await seedRemote("/wiki/planted.txt", "untracked instructions");
+    await seedRemote("/wiki/.md", "dotfile bypass");
+    await seedRemote("/sources/raw.txt", "tracked source");
+    await initCommand("test-db", undefined);
+    expect(await readFile(join(dir, "wiki", "valid.md"), "utf-8")).toBe("# Valid\n");
+    expect(await readFile(join(dir, "sources", "raw.txt"), "utf-8")).toBe("tracked source");
+    await expect(lstat(join(dir, "wiki", "planted.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(join(dir, "wiki", ".md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("skipping non-markdown remote file in /wiki: /wiki/planted.txt"));
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("skipping non-markdown remote file in /wiki: /wiki/.md"));
+
+    await syncCommand();
+    expect(remote.files.has("/wiki/planted.txt")).toBe(true);
+    expect(remote.files.has("/wiki/.md")).toBe(true);
+    await localPage("second.md", "# Second\n");
+    await syncCommand();
+    expect(remote.index.has("second")).toBe(true);
+    expect(remote.files.has("/wiki/planted.txt")).toBe(true);
+    expect(remote.files.has("/wiki/.md")).toBe(true);
+
+    await syncCommand({ full: true, prune: true });
+    expect(remote.files.has("/wiki/planted.txt")).toBe(false);
+    expect(remote.files.has("/wiki/.md")).toBe(false);
   });
   it("does not change databases on repeated init", async () => {
     await expect(initCommand("different-db", "new-token")).rejects.toThrow(/different database/);

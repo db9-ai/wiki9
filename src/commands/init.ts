@@ -12,7 +12,8 @@ import type { Db9Client } from "get-db9";
 import { ensureSafeDirectory, isNotFound, readSafeFile, remoteChildPath, writeSafeFileIfMissing } from "../utils/paths.js";
 import { displayText } from "../utils/output.js";
 import { operationRecorder, type OperationRecorder } from "../utils/operations.js";
-import { isBackendError } from "../utils/errors.js";
+import { cliError, isBackendError } from "../utils/errors.js";
+import { isMarkdownWikiPath } from "../utils/wiki.js";
 
 async function ensureDir(path: string) {
   await ensureSafeDirectory(process.cwd(), path, true, 0o700);
@@ -50,7 +51,24 @@ async function writeBinaryIfMissing(path: string, content: Uint8Array) {
   console.log(`  ${created ? "create" : "skip"} ${displayText(path)}${created ? "" : " (exists)"}`);
 }
 
-async function pullRemoteTree(client: Db9Client, dbId: string, dir: string, remotePath: string): Promise<number> {
+function stripUnescapedTrailingSpaces(line: string): string {
+  let end = line.length;
+  while (end > 0 && line[end - 1] === " ") {
+    let backslashes = 0;
+    for (let i = end - 2; i >= 0 && line[i] === "\\"; i--) backslashes++;
+    if (backslashes % 2 === 1) break;
+    end--;
+  }
+  return line.slice(0, end);
+}
+
+async function pullRemoteTree(
+  client: Db9Client,
+  dbId: string,
+  dir: string,
+  remotePath: string,
+  markdownOnly = false,
+): Promise<number> {
   if (!(await client.fs.exists(dbId, remotePath))) {
     return 0;
   }
@@ -61,10 +79,14 @@ async function pullRemoteTree(client: Db9Client, dbId: string, dir: string, remo
     const childRemotePath = remoteChildPath(remotePath, entry.path);
     if (entry.type === "dir") {
       await ensureDir(join(dir, childRemotePath.slice(1)));
-      downloaded += await pullRemoteTree(client, dbId, dir, childRemotePath);
+      downloaded += await pullRemoteTree(client, dbId, dir, childRemotePath, markdownOnly);
       continue;
     }
-    if (entry.type !== "file") throw new Error("Cannot restore a remote special file");
+    if (entry.type !== "file") throw cliError("Cannot restore a remote special file");
+    if (markdownOnly && !isMarkdownWikiPath(childRemotePath)) {
+      console.error(`Warning: skipping non-markdown remote file in /wiki: ${displayText(childRemotePath)}`);
+      continue;
+    }
 
     const localPath = join(dir, childRemotePath.replace(/^\//, ""));
     const content = await client.fs.readBinary(dbId, childRemotePath);
@@ -109,7 +131,7 @@ async function initialize(db: string, token: string | undefined, name: string | 
     // Do not persist a transient environment token when updating an existing config.
     previous = await loadConfig(dir, false);
     if (previous.db9?.database !== db) {
-      throw new Error("Existing wiki9.toml uses a different database; use a separate directory");
+      throw cliError("Existing wiki9.toml uses a different database; use a separate directory");
     }
   } catch (error) {
     if (!isNotFound(error)) throw error;
@@ -134,7 +156,7 @@ async function initialize(db: string, token: string | undefined, name: string | 
   if (!(await writeSafeFileIfMissing(dir, configPath, configContent, 0o600))) {
     const file = await open(configPath, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      if (!(await file.stat()).isFile()) throw new Error("wiki9.toml must be a regular file");
+      if (!(await file.stat()).isFile()) throw cliError("wiki9.toml must be a regular file");
       await file.chmod(0o600);
       await file.truncate(0);
       await file.writeFile(configContent);
@@ -160,7 +182,7 @@ async function initialize(db: string, token: string | undefined, name: string | 
   const ignoreEntries = ["wiki9.toml", ".wiki9/"];
   try {
     const existing = (await readSafeFile(dir, gitignorePath)).toString("utf-8");
-    const lines = existing.split(/\r?\n/).map((line) => line.trim());
+    const lines = existing.split(/\r?\n/).map(stripUnescapedTrailingSpaces);
     const lastNegation = lines.reduce((last, line, index) => line.startsWith("!") ? index : last, -1);
     const missingEntries = ignoreEntries.filter((entry) =>
       Math.max(lines.lastIndexOf(entry), lines.lastIndexOf(`/${entry}`)) <= lastNegation);
@@ -207,13 +229,13 @@ async function initialize(db: string, token: string | undefined, name: string | 
     console.log(`  DB9 schema initialized`);
 
     console.log(`\nPulling remote wiki data...`);
-    const pulledWiki = await pullRemoteTree(client, db, dir, "/wiki");
-    const pulledSources = await pullRemoteTree(client, db, dir, "/sources");
+    const pulledWiki = await pullRemoteTree(client, db, dir, "/wiki", true);
+    const pulledSources = await pullRemoteTree(client, db, dir, "/sources", false);
     const pulledLog = await pullRemoteFile(client, db, dir, "/log.md");
     console.log(`  pulled ${pulledWiki} wiki files, ${pulledSources} source files${pulledLog ? ", 1 log file" : ""}`);
   } catch (error) {
     const details = isBackendError(error) ? ` ${error.message}` : "";
-    throw new Error(`Initialization or remote restore failed. Retry \`wiki9 init\` before syncing.${details}`);
+    throw cliError(`Initialization or remote restore failed. Retry \`wiki9 init\` before syncing.${details}`);
   }
 
   // Write log.md

@@ -4,7 +4,7 @@ import { syncCommand } from "./commands/sync.js";
 import { searchCommand } from "./commands/search.js";
 import { indexCommand } from "./commands/index.js";
 import { statusCommand } from "./commands/status.js";
-import { displayText } from "./utils/output.js";
+import { formatCliError } from "./utils/errors.js";
 
 const program = new Command();
 
@@ -57,6 +57,6 @@ program
   });
 
 program.parseAsync().catch((error: unknown) => {
-  console.error(displayText(error instanceof Error ? error.message : "Command failed."));
+  console.error(formatCliError(error));
   process.exitCode = 1;
 });

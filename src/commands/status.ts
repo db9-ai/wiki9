@@ -3,11 +3,13 @@ import { loadConfig } from "../config.js";
 import { createClient, execSql } from "../db.js";
 import { displayText, printJson, type OutputOptions } from "../utils/output.js";
 import {
-  collectSourceFiles,
-  collectWikiPages,
+  collectSourceFileEntries,
+  collectWikiPageEntries,
+  loadWikiPage,
   normalizeWikiLinkTarget,
   parseFrontmatter,
   parseWikiLinks,
+  type WikiPageEntry,
 } from "../utils/wiki.js";
 
 export async function statusCommand(options: OutputOptions = {}) {
@@ -16,10 +18,10 @@ export async function statusCommand(options: OutputOptions = {}) {
   const dbId = config.db9.database;
   const dir = process.cwd();
 
-  const wikiPages = await collectWikiPages(join(dir, "wiki"));
-  const sourceFiles = await collectSourceFiles(join(dir, "sources"));
-  const localPages = wikiPages.length;
-  const localSources = sourceFiles.length;
+  const wikiEntries = await collectWikiPageEntries(join(dir, "wiki"));
+  const sourceEntries = await collectSourceFileEntries(join(dir, "sources"));
+  const localPages = wikiEntries.length;
+  const localSources = sourceEntries.length;
 
   let indexedPages = 0;
   let referencedSourceCount = 0;
@@ -36,8 +38,8 @@ export async function statusCommand(options: OutputOptions = {}) {
     console.error("DB9 query failed; database counts are unavailable.");
   }
 
-  const duplicatePageNames = new Map<string, typeof wikiPages>();
-  for (const page of wikiPages) {
+  const duplicatePageNames = new Map<string, WikiPageEntry[]>();
+  for (const page of wikiEntries) {
     const group = duplicatePageNames.get(page.shortName) ?? [];
     group.push(page);
     duplicatePageNames.set(page.shortName, group);
@@ -49,7 +51,8 @@ export async function statusCommand(options: OutputOptions = {}) {
 
   const ambiguousLinks: { page: string; link: string; matches: string[] }[] = [];
   const referencedSources = new Set<string>();
-  for (const page of wikiPages) {
+  for (const entry of wikiEntries) {
+    const page = await loadWikiPage(entry);
     const { sources } = parseFrontmatter(page.content);
     for (const source of sources) referencedSources.add(source);
 
@@ -60,14 +63,14 @@ export async function statusCommand(options: OutputOptions = {}) {
 
       const matches = duplicatePageNames.get(target)?.map((p) => p.slug).sort() ?? [];
       ambiguousLinks.push({
-        page: page.slug,
+        page: entry.slug,
         link: link.raw,
         matches,
       });
     }
   }
 
-  const unreferencedSources = sourceFiles
+  const unreferencedSources = sourceEntries
     .map((file) => file.path)
     .filter((path) => !referencedSources.has(path))
     .sort();
